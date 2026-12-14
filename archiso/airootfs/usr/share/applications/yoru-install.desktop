@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Install YoruOS
+GenericName=OS Disk & NVIDIA Installer
+Comment=Install YoruOS Hacker Hyprland with dedicated NVIDIA GPU support
+Exec=yoru-terminal --floating -e sudo yoru-install
+Icon=system-software-install
+Terminal=false
+Categories=System;Settings;
+Keywords=install;arch;yoruos;disk;nvidia;

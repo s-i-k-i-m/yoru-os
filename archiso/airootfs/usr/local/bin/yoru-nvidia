@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# >_ YoruOS — Dedicated NVIDIA & Hybrid GPU Configurator
+# ==============================================================================
+set -euo pipefail
+
+GREEN='\033[38;2;0;255;136m'
+CYAN='\033[38;2;0;229;255m'
+YELLOW='\033[38;2;251;191;36m'
+RED='\033[38;2;255;51;85m'
+RESET='\033[0m'
+
+log()  { echo -e "${GREEN}[YORU-GPU]${RESET} $*"; }
+info() { echo -e "${CYAN}[INFO]${RESET} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${RESET} $*"; }
+
+detect_gpu_profile() {
+    if grep -qw 'nomodeset' /proc/cmdline 2>/dev/null; then
+        echo "mesa"
+        return
+    fi
+
+    local has_nv=0 has_igpu=0
+    local vdev
+    for vdev in /sys/class/drm/card*/device/vendor; do
+        [ -f "$vdev" ] || continue
+        case "$(tr -d '[:space:]' < "$vdev")" in
+            0x10de) has_nv=1 ;;
+            0x8086|0x1002) has_igpu=1 ;;
+        esac
+    done
+
+    if [ "$has_nv" -eq 0 ] && command -v lspci >/dev/null 2>&1; then
+        local pci
+        pci=$(lspci -nn | grep -iE 'vga|3d|display' || true)
+        echo "$pci" | grep -qi '10de:' && has_nv=1
+        echo "$pci" | grep -qiE '8086:|1002:' && has_igpu=1
+    fi
+
+    if grep -qw 'yoru.gpu=nvidia' /proc/cmdline 2>/dev/null; then
+        if [ "$has_igpu" -eq 1 ]; then
+            echo "hybrid"
+        else
+            echo "nvidia"
+        fi
+        return
+    fi
+
+    if [ "$has_nv" -eq 1 ] && [ "$has_igpu" -eq 1 ]; then
+        echo "hybrid"
+    elif [ "$has_nv" -eq 1 ]; then
+        echo "nvidia"
+    else
+        echo "mesa"
+    fi
+}
+
+ordered_hybrid_drm_cards() {
+    local igpus=() nv_cards=() card vfile vendor base
+    for card in /dev/dri/card[0-9]*; do
+        [ -e "$card" ] || continue
+        base="$(basename "$card")"
+        vfile="/sys/class/drm/${base}/device/vendor"
+        [ -f "$vfile" ] || continue
+        vendor="$(tr -d '[:space:]' < "$vfile")"
+        if [ "$vendor" = "0x10de" ]; then
+            nv_cards+=("$card")
+        else
+            igpus+=("$card")
+        fi
+    done
+    local joined=""
+    local c
+    for c in "${igpus[@]}" "${nv_cards[@]}"; do
+        [ -n "$joined" ] && joined+=":"
+        joined+="$c"
+    done
+    echo "$joined"
+}
+
+write_hypr_gpu_lua() {
+    local mode="$1"
+    local out_file="$2"
+    mkdir -p "$(dirname "$out_file")"
+
+    case "$mode" in
+        nvidia)
+            cat > "$out_file" <<'EOF'
+-- Auto-configured Dedicated NVIDIA Wayland Profile (Hyprland v0.57+)
+hl.env("LIBVA_DRIVER_NAME", "nvidia")
+hl.env("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+hl.env("NVD_BACKEND", "direct")
+hl.env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+
+hl.config({
+    opengl = {
+        nvidia_anti_flicker = true,
+    },
+    cursor = {
+        no_hardware_cursors = true,
+    },
+})
+EOF
+            ;;
+        hybrid)
+            local drm_list
+            drm_list="$(ordered_hybrid_drm_cards)"
+            {
+                echo "-- Auto-configured Hybrid Optimus (iGPU + NVIDIA dGPU) Profile (Hyprland v0.57+)"
+                if [ -n "$drm_list" ]; then
+                    echo "hl.env(\"AQ_DRM_DEVICES\", \"${drm_list}\")"
+                fi
+                cat <<'EOF'
+-- Keep VA-API on the iGPU when driving the display (env.lua sets vaapi for Qt); use prime-run to offload to NVIDIA
+hl.env("NVD_BACKEND", "direct")
+hl.env("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+
+hl.config({
+    opengl = {
+        nvidia_anti_flicker = true,
+    },
+    cursor = {
+        no_hardware_cursors = true,
+    },
+})
+EOF
+            } > "$out_file"
+            ;;
+        mesa|*)
+            cat > "$out_file" <<'EOF'
+-- Standard Mesa / AMD / Intel / VM GPU Profile
+EOF
+            ;;
+    esac
+}
+
+configure_target_system() {
+    local mode="$1"
+    local root_dir="$2"
+
+    local modprobe_file="${root_dir}/etc/modprobe.d/nvidia-yoruos.conf"
+    local modules_file="${root_dir}/etc/modules-load.d/nvidia-drm.conf"
+    local mkinit_file="${root_dir}/etc/mkinitcpio.conf.d/nvidia.conf"
+    local hook_file="${root_dir}/etc/pacman.d/hooks/nvidia-yoruos.hook"
+    local grub_file="${root_dir}/etc/default/grub"
+
+    if [ "$mode" = "nvidia" ] || [ "$mode" = "hybrid" ]; then
+        mkdir -p "${root_dir}/etc/modprobe.d" "${root_dir}/etc/modules-load.d" "${root_dir}/etc/mkinitcpio.conf.d" "${root_dir}/etc/pacman.d/hooks"
+        cat > "$modprobe_file" <<'EOF'
+# YoruOS NVIDIA DRM KMS & Wayland Suspend/Resume Configuration
+options nvidia_drm modeset=1 fbdev=1
+options nvidia NVreg_PreserveVideoMemoryAllocations=1
+EOF
+
+        cat > "$modules_file" <<'EOF'
+# Load NVIDIA DRM modules early before display manager
+nvidia
+nvidia_modeset
+nvidia_uvm
+nvidia_drm
+EOF
+
+        cat > "$mkinit_file" <<'EOF'
+# Early KMS for NVIDIA DRM Wayland
+MODULES+=(nvidia nvidia_modeset nvidia_uvm nvidia_drm)
+EOF
+
+        cat > "$hook_file" <<'EOF'
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = nvidia-open
+Target = nvidia-open-dkms
+Target = linux
+Target = linux-lts
+
+[Action]
+Description = Updating initramfs after NVIDIA/kernel change...
+Depends = mkinitcpio
+When = PostTransaction
+NeedsTargets
+Exec = /bin/sh -c 'while read -r trg; do case $trg in linux*) exit 0;; esac; done; /usr/bin/mkinitcpio -P'
+EOF
+
+        if [ -f "$grub_file" ]; then
+            sed -i -E 's/ ?nvidia_drm\.(modeset|fbdev)=[01]//g' "$grub_file"
+            sed -i -E 's/^(GRUB_CMDLINE_LINUX_DEFAULT="[^"]*)"/\1 nvidia_drm.modeset=1 nvidia_drm.fbdev=1"/' "$grub_file"
+            sed -i -E 's/GRUB_CMDLINE_LINUX_DEFAULT=" /GRUB_CMDLINE_LINUX_DEFAULT="/' "$grub_file"
+        fi
+
+        if [ "$root_dir" = "/" ]; then
+            for svc in nvidia-suspend nvidia-hibernate nvidia-resume nvidia-persistenced; do
+                systemctl enable "${svc}.service" 2>/dev/null || true
+            done
+        else
+            arch-chroot "$root_dir" /bin/bash -c '
+                for svc in nvidia-suspend nvidia-hibernate nvidia-resume nvidia-persistenced; do
+                    [ -e "/usr/lib/systemd/system/${svc}.service" ] && systemctl enable "${svc}.service" || true
+                done
+            '
+        fi
+    else
+        rm -f "$modprobe_file" "$modules_file" "$mkinit_file" "$hook_file"
+        if [ -f "$grub_file" ]; then
+            sed -i -E 's/ ?nvidia_drm\.(modeset|fbdev)=[01]//g' "$grub_file"
+        fi
+    fi
+}
+
+apply_profile() {
+    local req_mode="$1"
+    local target_root="$2"
+    local target_user="$3"
+    local is_live="$4"
+
+    local mode="$req_mode"
+    if [ "$mode" = "auto" ]; then
+        mode="$(detect_gpu_profile)"
+    fi
+
+    log "Resolved GPU profile: ${CYAN}${mode}${RESET}"
+
+    if [ "$is_live" -eq 1 ]; then
+        if [ "$mode" = "nvidia" ] || [ "$mode" = "hybrid" ]; then
+            modprobe nvidia nvidia_modeset nvidia_uvm nvidia_drm 2>/dev/null || warn "Could not modprobe nvidia-open (legacy card or VM?)"
+        fi
+        local user_gpu_lua="${target_root%/}/home/${target_user}/.config/hypr/hyprland/yoru_gpu.lua"
+        write_hypr_gpu_lua "$mode" "$user_gpu_lua"
+        chown "${target_user}:${target_user}" "$user_gpu_lua" 2>/dev/null || true
+        return 0
+    fi
+
+    configure_target_system "$mode" "$target_root"
+    local skel_gpu_lua="${target_root%/}/etc/skel/.config/hypr/hyprland/yoru_gpu.lua"
+    write_hypr_gpu_lua "$mode" "$skel_gpu_lua"
+    if [ -n "$target_user" ] && [ -d "${target_root%/}/home/${target_user}/.config/hypr/hyprland" ]; then
+        local home_gpu_lua="${target_root%/}/home/${target_user}/.config/hypr/hyprland/yoru_gpu.lua"
+        write_hypr_gpu_lua "$mode" "$home_gpu_lua"
+        if [ "$target_root" = "/" ]; then
+            chown "${target_user}:${target_user}" "$home_gpu_lua" 2>/dev/null || true
+        else
+            arch-chroot "$target_root" chown "${target_user}:${target_user}" "/home/${target_user}/.config/hypr/hyprland/yoru_gpu.lua" 2>/dev/null || true
+        fi
+    fi
+}
+
+show_status() {
+    echo -e "${GREEN}=== YORU OS // GPU & WAYLAND DIAGNOSTICS ===${RESET}"
+    echo -e "${CYAN}Detected Profile:${RESET} $(detect_gpu_profile)"
+    echo -e "${CYAN}PCI Display Devices:${RESET}"
+    lspci -nn | grep -iE 'vga|3d|display' || true
+    echo -e "${CYAN}DRM Nodes:${RESET}"
+    ls -l /dev/dri/ 2>/dev/null || true
+    echo -e "${CYAN}Kernel NVIDIA Modules:${RESET}"
+    lsmod | grep -E 'nvidia|nouveau|amdgpu|i915' || true
+    echo -e "${CYAN}nvidia_drm parameters:${RESET}"
+    for p in modeset fbdev; do
+        [ -r "/sys/module/nvidia_drm/parameters/${p}" ] && echo "  ${p} = $(cat /sys/module/nvidia_drm/parameters/${p})"
+    done
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        echo -e "${CYAN}nvidia-smi:${RESET}"
+        nvidia-smi || true
+    fi
+}
+
+# Parse CLI flags
+MODE=""
+TARGET_ROOT="/"
+TARGET_USER="${SUDO_USER:-yoru}"
+IS_LIVE=0
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --apply)
+            MODE="${2:-auto}"; shift 2 ;;
+        --target)
+            TARGET_ROOT="${2:-/}"; shift 2 ;;
+        --user)
+            TARGET_USER="${2:-yoru}"; shift 2 ;;
+        --live)
+            IS_LIVE=1; shift ;;
+        --status)
+            show_status; exit 0 ;;
+        *)
+            echo "Usage: yoru-nvidia [--apply auto|nvidia|hybrid|mesa] [--target /] [--user name] [--live] [--status]"
+            exit 1 ;;
+    esac
+done
+
+if [ -n "$MODE" ]; then
+    [ "$EUID" -eq 0 ] || exec sudo "$0" --apply "$MODE" --target "$TARGET_ROOT" --user "$TARGET_USER" $([ "$IS_LIVE" -eq 1 ] && echo "--live")
+    apply_profile "$MODE" "$TARGET_ROOT" "$TARGET_USER" "$IS_LIVE"
+    exit 0
+fi
+
+# Interactive Hacker GPU Configurator Menu
+[ "$EUID" -eq 0 ] || exec sudo "$0" "$@"
+
+clear
+echo -e "${GREEN}╔════════════════════════════════════════════════════════════════════╗${RESET}"
+echo -e "${GREEN}║${CYAN}       >_ YORU OS // DEDICATED NVIDIA & GPU CONFIGURATOR            ${GREEN}║${RESET}"
+echo -e "${GREEN}╚════════════════════════════════════════════════════════════════════╝${RESET}"
+echo ""
+show_status
+echo ""
+echo -e "  ${GREEN}[1]${RESET} Auto-Detect GPU Hardware"
+echo -e "  ${GREEN}[2]${RESET} Dedicated NVIDIA GPU (Desktop / MUX — nvidia-open + KMS + Env)"
+echo -e "  ${GREEN}[3]${RESET} Hybrid Laptop (Intel/AMD iGPU + NVIDIA dGPU — Optimus PRIME)"
+echo -e "  ${GREEN}[4]${RESET} AMD / Intel / Virtual Machine (Mesa only)"
+echo -e "  ${CYAN}[q]${RESET} Exit"
+echo ""
+read -r -p "  Select GPU profile [1-4/q]: " pick
+case "$pick" in
+    1) SEL="auto" ;;
+    2) SEL="nvidia" ;;
+    3) SEL="hybrid" ;;
+    4) SEL="mesa" ;;
+    *) exit 0 ;;
+esac
+
+apply_profile "$SEL" "/" "$TARGET_USER" 0
+if [ "$SEL" = "nvidia" ] || [ "$SEL" = "hybrid" ] || [ "$(detect_gpu_profile)" != "mesa" ]; then
+    info "Rebuilding initramfs (mkinitcpio -P) and GRUB config if present..."
+    mkinitcpio -P || true
+    [ -f /boot/grub/grub.cfg ] && grub-mkconfig -o /boot/grub/grub.cfg || true
+fi
+log "Done! Reboot recommended for kernel parameters & initramfs changes to take effect."

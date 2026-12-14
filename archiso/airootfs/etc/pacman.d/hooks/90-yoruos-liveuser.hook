@@ -1,0 +1,13 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = fish
+
+[Action]
+Description = Creating YoruOS live user...
+When = PostTransaction
+Depends = shadow
+Exec = /usr/bin/bash -c 'id -u yoru >/dev/null 2>&1 || /usr/bin/useradd -m -u 1000 -G wheel,audio,video,input,storage,optical -s /usr/bin/fish yoru; echo "yoru:yoru" | /usr/bin/chpasswd'
+
+# remove from airootfs

@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# >_ YoruOS — Reliable Wayland Terminal Launcher (Foot + Kitty Fallback)
+# ==============================================================================
+set -euo pipefail
+
+FLOATING=0
+ARGS=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -1)
+            shift
+            ;;
+        --floating)
+            FLOATING=1
+            shift
+            ;;
+        --class)
+            [ "${2:-}" = "yoru-floating" ] && FLOATING=1
+            shift 2
+            ;;
+        -e)
+            shift
+            ARGS+=("$@")
+            break
+            ;;
+        *)
+            ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if command -v foot >/dev/null 2>&1; then
+    FOOT_OPTS=()
+    [ "$FLOATING" -eq 1 ] && FOOT_OPTS+=(--app-id=yoru-floating)
+    if [ "${#ARGS[@]}" -gt 0 ]; then
+        exec foot "${FOOT_OPTS[@]}" "${ARGS[@]}"
+    else
+        exec foot "${FOOT_OPTS[@]}"
+    fi
+fi
+
+if command -v kitty >/dev/null 2>&1; then
+    KITTY_OPTS=()
+    [ "$FLOATING" -eq 1 ] && KITTY_OPTS+=(--class yoru-floating)
+    if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --quiet; then
+        export LIBGL_ALWAYS_SOFTWARE=1
+    fi
+    if [ "${#ARGS[@]}" -gt 0 ]; then
+        exec kitty "${KITTY_OPTS[@]}" -e "${ARGS[@]}"
+    else
+        exec kitty "${KITTY_OPTS[@]}"
+    fi
+fi
+
+echo "Error: Neither foot nor kitty is installed." >&2
+exit 1

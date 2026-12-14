@@ -1,0 +1,57 @@
+# ==============================================================================
+# >_ YoruOS — Hacker Terminal Starship Prompt
+# ==============================================================================
+
+format = '''
+[┌─\[](#4d7c66)$os[\]─\[](#4d7c66)$directory[\]](#4d7c66)$git_branch$git_status$python$nodejs$rust$golang$cmd_duration
+[└─](#4d7c66)$character'''
+
+[os]
+disabled = false
+style = "fg:#00ff88 bold"
+format = "[>_ YORU]($style)"
+
+[directory]
+style = "fg:#00e5ff bold"
+format = "[$path]($style)"
+truncation_length = 3
+truncation_symbol = "…/"
+
+[git_branch]
+symbol = "  "
+style = "fg:#00ff88 bold"
+format = "[$symbol$branch]($style)"
+
+[git_status]
+style = "fg:#ff3355 bold"
+format = "[ $all_status$ahead_behind]($style)"
+
+[python]
+symbol = "  "
+style = "fg:#00e5ff"
+format = "[$symbol($version)]($style)"
+
+[nodejs]
+symbol = "  "
+style = "fg:#00ff88"
+format = "[$symbol($version)]($style)"
+
+[rust]
+symbol = "  "
+style = "fg:#fbbf24"
+format = "[$symbol($version)]($style)"
+
+[golang]
+symbol = "  "
+style = "fg:#00e5ff"
+format = "[$symbol($version)]($style)"
+
+[cmd_duration]
+min_time = 2000
+style = "fg:#fbbf24"
+format = "[ 󱎫 $duration]($style)"
+
+[character]
+success_symbol = "[❯](bold #00ff88)"
+error_symbol = "[❯](bold #ff3355)"
+vimcmd_symbol = "[❮](bold #00e5ff)"

@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# >_ YoruOS — Guided Offline/Online Disk Installer with Dedicated NVIDIA Setup
+# ==============================================================================
+set -euo pipefail
+
+if [ "$EUID" -ne 0 ]; then
+    exec sudo "$0" "$@"
+fi
+
+GREEN='\033[38;2;0;255;136m'
+CYAN='\033[38;2;0;229;255m'
+YELLOW='\033[38;2;251;191;36m'
+RED='\033[38;2;255;51;85m'
+RESET='\033[0m'
+
+log()  { echo -e "${GREEN}[YORU-INSTALL]${RESET} $*"; }
+info() { echo -e "${CYAN}[INFO]${RESET} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${RESET} $*"; }
+err()  { echo -e "${RED}[ERROR]${RESET} $*" >&2; }
+
+cleanup() {
+    umount -R /mnt 2>/dev/null || true
+}
+trap cleanup EXIT
+
+clear
+echo -e "${GREEN}╔════════════════════════════════════════════════════════════════════╗${RESET}"
+echo -e "${GREEN}║${CYAN}       >_ YORU OS // HACKER EDITION & NVIDIA INSTALLER              ${GREEN}║${RESET}"
+echo -e "${GREEN}╚════════════════════════════════════════════════════════════════════╝${RESET}"
+echo ""
+
+IS_UEFI=0
+if [ -d /sys/firmware/efi/efivars ]; then
+    IS_UEFI=1
+    log "Firmware Mode: ${GREEN}UEFI (GPT)${RESET}"
+else
+    log "Firmware Mode: ${CYAN}Legacy BIOS (MBR)${RESET}"
+fi
+
+echo ""
+info "Detected Display Adapters:"
+lspci -nn | grep -iE 'vga|3d|display' || true
+echo ""
+
+log "Available block devices:"
+lsblk -dpno NAME,SIZE,MODEL,TRAN | grep -v "loop\|sr\|rom" || lsblk -dpno NAME,SIZE,MODEL
+echo ""
+
+read -r -p "Target disk (e.g. /dev/sda or /dev/nvme0n1): " TARGET_DISK
+if [ ! -b "$TARGET_DISK" ]; then
+    err "Block device '$TARGET_DISK' does not exist."
+    exit 1
+fi
+
+echo -e "${RED}WARNING: ALL DATA ON ${TARGET_DISK} WILL BE PERMANENTLY ERASED!${RESET}"
+read -r -p "Type YES (uppercase) to confirm partitioning ${TARGET_DISK}: " CONFIRM
+if [ "$CONFIRM" != "YES" ]; then
+    log "Installation aborted."
+    exit 0
+fi
+
+echo ""
+echo -e "${GREEN}--- Select GPU / NVIDIA Installation Profile ---${RESET}"
+echo -e "  ${GREEN}[1]${RESET} Auto-Detect GPU Hardware (Recommended)"
+echo -e "  ${GREEN}[2]${RESET} Dedicated NVIDIA GPU (Desktop / MUX — nvidia-open + DRM KMS + Wayland)"
+echo -e "  ${GREEN}[3]${RESET} Hybrid Laptop (Intel/AMD iGPU + NVIDIA dGPU — Optimus PRIME + AQ_DRM_DEVICES)"
+echo -e "  ${CYAN}[4]${RESET} AMD / Intel / Virtual Machine (Pure Mesa — cleans NVIDIA packages)"
+read -r -p "GPU Profile [1]: " GPU_CHOICE
+GPU_CHOICE="${GPU_CHOICE:-1}"
+case "$GPU_CHOICE" in
+    2) GPU_MODE="nvidia" ;;
+    3) GPU_MODE="hybrid" ;;
+    4) GPU_MODE="mesa" ;;
+    *) GPU_MODE="auto" ;;
+esac
+
+if [ "$GPU_MODE" = "auto" ] && command -v yoru-nvidia >/dev/null 2>&1; then
+    GPU_MODE=$(yoru-nvidia --status 2>/dev/null | awk -F': ' '/Detected Profile/{print $2; exit}')
+    GPU_MODE="${GPU_MODE:-mesa}"
+fi
+info "Selected GPU installation profile: ${GREEN}${GPU_MODE}${RESET}"
+
+NVIDIA_DKMS=0
+INSTALL_LIB32_NV=0
+if [ "$GPU_MODE" = "nvidia" ] || [ "$GPU_MODE" = "hybrid" ]; then
+    echo ""
+    echo -e "${CYAN}NVIDIA Kernel Module Options:${RESET}"
+    echo -e "  ${GREEN}[1]${RESET} nvidia-open (Pre-installed offline — RTX 20xx/30xx/40xx/50xx & GTX 16xx)"
+    echo -e "  ${CYAN}[2]${RESET} nvidia-open-dkms (Requires internet — best if installing custom kernels)"
+    read -r -p "Module choice [1]: " NV_MOD_CHOICE
+    [ "${NV_MOD_CHOICE:-1}" = "2" ] && NVIDIA_DKMS=1
+
+    read -r -p "Install 32-bit NVIDIA Vulkan/OpenGL (lib32-nvidia-utils for Steam, requires internet)? [y/N]: " NV32_ANS
+    [[ "${NV32_ANS:-N}" =~ ^[Yy]$ ]] && INSTALL_LIB32_NV=1
+fi
+
+echo ""
+read -r -p "New username [yoru]: " NEW_USER
+NEW_USER="${NEW_USER:-yoru}"
+
+while true; do
+    read -r -s -p "Password for ${NEW_USER}: " USER_PASS1; echo ""
+    read -r -s -p "Confirm password: " USER_PASS2; echo ""
+    if [ -n "$USER_PASS1" ] && [ "$USER_PASS1" = "$USER_PASS2" ]; then
+        break
+    fi
+    err "Passwords do not match or are empty. Try again."
+done
+
+read -r -p "Hostname [yoruos]: " NEW_HOSTNAME
+NEW_HOSTNAME="${NEW_HOSTNAME:-yoruos}"
+
+read -r -p "Timezone [Asia/Tehran]: " NEW_TZ
+NEW_TZ="${NEW_TZ:-Asia/Tehran}"
+[ -f "/usr/share/zoneinfo/${NEW_TZ}" ] || NEW_TZ="UTC"
+
+echo ""
+log "Partitioning ${TARGET_DISK}..."
+umount -R /mnt 2>/dev/null || true
+wipefs -af "$TARGET_DISK"
+
+if [[ "$TARGET_DISK" =~ (nvme|mmcblk|loop) ]]; then
+    PART_PREFIX="${TARGET_DISK}p"
+else
+    PART_PREFIX="${TARGET_DISK}"
+fi
+
+if [ "$IS_UEFI" -eq 1 ]; then
+    parted -s "$TARGET_DISK" mklabel gpt
+    parted -s "$TARGET_DISK" mkpart ESP fat32 1MiB 513MiB
+    parted -s "$TARGET_DISK" set 1 esp on
+    parted -s "$TARGET_DISK" mkpart primary ext4 513MiB 100%
+    partprobe "$TARGET_DISK"
+    sleep 1
+    EFI_PART="${PART_PREFIX}1"
+    ROOT_PART="${PART_PREFIX}2"
+    mkfs.fat -F32 -n YORUEFI "$EFI_PART"
+    mkfs.ext4 -F -L YORUROOT "$ROOT_PART"
+    mount "$ROOT_PART" /mnt
+    mkdir -p /mnt/boot/efi
+    mount "$EFI_PART" /mnt/boot/efi
+else
+    parted -s "$TARGET_DISK" mklabel msdos
+    parted -s "$TARGET_DISK" mkpart primary ext4 1MiB 100%
+    parted -s "$TARGET_DISK" set 1 boot on
+    partprobe "$TARGET_DISK"
+    sleep 1
+    ROOT_PART="${PART_PREFIX}1"
+    mkfs.ext4 -F -L YORUROOT "$ROOT_PART"
+    mount "$ROOT_PART" /mnt
+fi
+
+log "Deploying YoruOS root filesystem..."
+SRC_ROOT="/run/archiso/airootfs"
+if [ ! -d "$SRC_ROOT" ]; then
+    SRC_ROOT="/"
+fi
+
+rsync -aHAX --info=progress2 \
+    --exclude='/dev/*' \
+    --exclude='/proc/*' \
+    --exclude='/sys/*' \
+    --exclude='/tmp/*' \
+    --exclude='/run/*' \
+    --exclude='/mnt/*' \
+    --exclude='/media/*' \
+    --exclude='/lost+found' \
+    --exclude='/home/yoru/*' \
+    --exclude='/etc/mkinitcpio.conf.d/archiso.conf' \
+    --exclude='/etc/systemd/system/yoruos-live-setup.service' \
+    --exclude='/etc/systemd/system/systemd-firstboot.service' \
+    --exclude='/etc/systemd/system/multi-user.target.wants/yoruos-live-setup.service' \
+    --exclude='/etc/sudoers.d/yoru-wheel' \
+    "${SRC_ROOT}/" /mnt/
+
+mkdir -p /mnt/{dev,proc,sys,tmp,run,mnt}
+chmod 1777 /mnt/tmp
+
+KVER=$(ls /mnt/usr/lib/modules | head -n1)
+if [ -n "$KVER" ] && [ -f "/mnt/usr/lib/modules/${KVER}/vmlinuz" ]; then
+    cp -f "/mnt/usr/lib/modules/${KVER}/vmlinuz" /mnt/boot/vmlinuz-linux
+fi
+
+log "Generating fstab and configuring target system..."
+genfstab -U /mnt > /mnt/etc/fstab
+echo "$NEW_HOSTNAME" > /mnt/etc/hostname
+cat > /mnt/etc/hosts <<EOF
+127.0.0.1   localhost
+::1         localhost
+127.0.1.1   ${NEW_HOSTNAME}.localdomain ${NEW_HOSTNAME}
+EOF
+
+echo "%wheel ALL=(ALL:ALL) ALL" > /mnt/etc/sudoers.d/10-wheel
+chmod 440 /mnt/etc/sudoers.d/10-wheel
+
+arch-chroot /mnt /bin/bash -euo pipefail -c "
+    ln -sf /usr/share/zoneinfo/${NEW_TZ} /etc/localtime
+    hwclock --systohc || true
+    locale-gen
+
+    if id -u yoru >/dev/null 2>&1 && [ '${NEW_USER}' != 'yoru' ]; then
+        userdel -r yoru 2>/dev/null || true
+    fi
+    if ! id -u '${NEW_USER}' >/dev/null 2>&1; then
+        useradd -m -G wheel,audio,video,input,storage,optical -s /usr/bin/fish '${NEW_USER}'
+    else
+        mkdir -p '/home/${NEW_USER}'
+        cp -a /etc/skel/. '/home/${NEW_USER}/'
+    fi
+    chsh -s /usr/bin/fish '${NEW_USER}' 2>/dev/null || true
+
+    # Update hardcoded /home/yoru references in user Ninomae-Shell state & settings
+    for f in '/home/${NEW_USER}/Ninomae-Shell/config/ninomae-shell/config.json' '/home/${NEW_USER}/.local/state/quickshell/user/generated/wallpaper/path.txt'; do
+        [ -f \"\$f\" ] && sed -i 's|/home/yoru/|/home/${NEW_USER}/|g' \"\$f\" || true
+    done
+    chown -hR '${NEW_USER}:${NEW_USER}' '/home/${NEW_USER}'
+
+    for synced in /usr/share/sddm/themes/Ninomae/theme.conf /usr/share/sddm/themes/Ninomae/wallpaper.jpg; do
+        [ -f \"\$synced\" ] && chown 'root:${NEW_USER}' \"\$synced\" && chmod 0664 \"\$synced\" || true
+    done
+
+    echo '${NEW_USER}:${USER_PASS1}' | chpasswd
+    echo 'root:${USER_PASS1}' | chpasswd
+
+    mkdir -p /var/lib/sddm
+    printf '[Last]\nUser=%s\nSession=/usr/share/wayland-sessions/hyprland.desktop\n' '${NEW_USER}' > /var/lib/sddm/state.conf
+"
+
+# Apply GPU & NVIDIA configuration cleanly via shared yoru-nvidia helper
+if [ "$GPU_MODE" = "nvidia" ] || [ "$GPU_MODE" = "hybrid" ]; then
+    if [ "$NVIDIA_DKMS" -eq 1 ]; then
+        log "Switching to nvidia-open-dkms (online)..."
+        cp -f /etc/resolv.conf /mnt/etc/resolv.conf 2>/dev/null || true
+        arch-chroot /mnt pacman -Sy --noconfirm --needed linux-headers nvidia-open-dkms || warn "DKMS install failed; keeping pre-installed nvidia-open."
+    fi
+    if [ "$INSTALL_LIB32_NV" -eq 1 ]; then
+        log "Installing lib32-nvidia-utils (online)..."
+        cp -f /etc/resolv.conf /mnt/etc/resolv.conf 2>/dev/null || true
+        arch-chroot /mnt pacman -Sy --noconfirm --needed lib32-nvidia-utils || warn "lib32-nvidia-utils install failed; skipping."
+    fi
+else
+    log "Cleaning unused NVIDIA packages for Mesa/AMD/Intel/VM target..."
+    arch-chroot /mnt pacman -Rns --noconfirm nvidia-open nvidia-settings nvidia-prime libva-nvidia-driver nvidia-utils 2>/dev/null || true
+fi
+
+log "Applying GPU profile (${GPU_MODE}) to target system..."
+yoru-nvidia --apply "$GPU_MODE" --target /mnt --user "$NEW_USER"
+
+TARGET_VM_CONF="/mnt/home/${NEW_USER}/.config/hypr/hyprland/yoru_vm.lua"
+mkdir -p "$(dirname "$TARGET_VM_CONF")"
+if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --quiet; then
+    cat > "$TARGET_VM_CONF" <<'EOF'
+-- Auto-generated VM compatibility override
+hl.env("TERMINAL", "yoru-terminal")
+hl.env("LIBGL_ALWAYS_SOFTWARE", "1")
+hl.config({
+    cursor = {
+        no_hardware_cursors = true,
+    },
+})
+EOF
+else
+    echo "-- Bare-metal session" > "$TARGET_VM_CONF"
+fi
+arch-chroot /mnt chown "${NEW_USER}:${NEW_USER}" "/home/${NEW_USER}/.config/hypr/hyprland/yoru_vm.lua" 2>/dev/null || true
+
+log "Building initramfs and GRUB bootloader..."
+arch-chroot /mnt /bin/bash -euo pipefail -c "
+    mkinitcpio -P
+    if [ '${IS_UEFI}' -eq 1 ]; then
+        grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=YoruOS
+    else
+        grub-install --target=i386-pc '${TARGET_DISK}'
+    fi
+    grub-mkconfig -o /boot/grub/grub.cfg
+"
+
+ok "YoruOS installation completed (${GPU_MODE} GPU profile)! You can reboot now."

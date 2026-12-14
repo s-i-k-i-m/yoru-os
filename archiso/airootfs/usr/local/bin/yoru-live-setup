@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# YoruOS Live Session Initialization (runs Before=display-manager.service)
+# ==============================================================================
+set -euo pipefail
+
+LIVE_USER="yoru"
+LIVE_HOME="/home/${LIVE_USER}"
+
+# Ensure live user exists with proper groups & Fish shell (matching Ninomae-Shell)
+if ! id -u "$LIVE_USER" >/dev/null 2>&1; then
+    useradd -m -u 1000 -G wheel,audio,video,input,storage,optical -s /usr/bin/fish "$LIVE_USER"
+fi
+echo "${LIVE_USER}:yoru" | chpasswd
+
+# Ensure skeleton configs are populated if missing
+if [ ! -f "${LIVE_HOME}/.config/hypr/hyprland.lua" ] && [ -d /etc/skel ]; then
+    mkdir -p "$LIVE_HOME"
+    cp -a /etc/skel/. "${LIVE_HOME}/"
+fi
+
+mkdir -p "${LIVE_HOME}/Pictures/Screenshots" "${LIVE_HOME}/Pictures/Wallpapers" "${LIVE_HOME}/Projects"
+
+# Auto-detect GPU & configure NVIDIA/Hybrid/Mesa + VM cursor safety
+if command -v yoru-nvidia >/dev/null 2>&1; then
+    yoru-nvidia --apply auto --target / --user "$LIVE_USER" --live || true
+fi
+
+VM_CONF="${LIVE_HOME}/.config/hypr/hyprland/yoru_vm.lua"
+mkdir -p "$(dirname "$VM_CONF")"
+if command -v systemd-detect-virt >/dev/null 2>&1 && systemd-detect-virt --quiet; then
+    VIRT_TYPE=$(systemd-detect-virt || true)
+    cat > "$VM_CONF" <<EOF
+-- Auto-generated VM compatibility override (detected: ${VIRT_TYPE})
+hl.env("TERMINAL", "yoru-terminal")
+hl.env("LIBGL_ALWAYS_SOFTWARE", "1")
+hl.config({
+    cursor = {
+        no_hardware_cursors = true,
+    },
+})
+EOF
+else
+    echo "-- Bare-metal session detected" > "$VM_CONF"
+fi
+
+chown -hR "${LIVE_USER}:${LIVE_USER}" "$LIVE_HOME"
+
+# Allow live user to sync wallpaper & colours into SDDM Ninomae theme without sudo
+for synced in /usr/share/sddm/themes/Ninomae/theme.conf /usr/share/sddm/themes/Ninomae/wallpaper.jpg; do
+    [ -f "$synced" ] || continue
+    chown "root:${LIVE_USER}" "$synced"
+    chmod 0664 "$synced"
+done
+
+# Pre-seed SDDM state so yoru + Hyprland are selected automatically on first boot
+mkdir -p /var/lib/sddm
+if [ ! -f /var/lib/sddm/state.conf ]; then
+    cat > /var/lib/sddm/state.conf <<'EOF'
+[Last]
+User=yoru
+Session=/usr/share/wayland-sessions/hyprland.desktop
+EOF
+    chown -R sddm:sddm /var/lib/sddm 2>/dev/null || true
+fi

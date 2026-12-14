@@ -1,0 +1,12 @@
+[Unit]
+Description=YoruOS Live Environment Initialization
+After=local-fs.target systemd-user-sessions.service
+Before=display-manager.service sddm.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/yoru-live-setup
+
+[Install]
+WantedBy=multi-user.target

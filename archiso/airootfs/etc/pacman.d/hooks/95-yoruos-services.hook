@@ -1,0 +1,17 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = sddm
+Target = networkmanager
+Target = bluez
+Target = power-profiles-daemon
+Target = nvidia-utils
+
+[Action]
+Description = Enabling YoruOS system and NVIDIA power services...
+When = PostTransaction
+Depends = systemd
+Exec = /usr/bin/bash -c 'mkdir -p /etc/systemd/system/multi-user.target.wants /etc/systemd/system/bluetooth.target.wants /etc/systemd/system/systemd-suspend.service.wants /etc/systemd/system/systemd-hibernate.service.wants; for s in sddm NetworkManager systemd-timesyncd bluetooth power-profiles-daemon qemu-guest-agent nvidia-suspend nvidia-hibernate nvidia-resume nvidia-persistenced; do [ -e "/usr/lib/systemd/system/${s}.service" ] && systemctl enable "${s}.service" || true; done; ln -sf /etc/systemd/system/yoruos-live-setup.service /etc/systemd/system/multi-user.target.wants/yoruos-live-setup.service'
+
+# remove from airootfs

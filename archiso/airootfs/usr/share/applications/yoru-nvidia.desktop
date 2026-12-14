@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=NVIDIA GPU Configurator (YoruOS)
+GenericName=GPU & Wayland Driver Profile
+Comment=Configure Dedicated NVIDIA, Hybrid Optimus, or Mesa GPU profile for Hyprland
+Exec=yoru-terminal --floating -e sudo yoru-nvidia
+Icon=nvidia-settings
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=nvidia;gpu;driver;hyprland;wayland;

@@ -1,0 +1,6 @@
+out/
+work/
+*.iso
+*.log
+.DS_Store
+Thumbs.db

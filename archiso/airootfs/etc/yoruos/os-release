@@ -1,0 +1,9 @@
+NAME="YoruOS"
+PRETTY_NAME="YoruOS (Hacker Hyprland NVIDIA)"
+ID=yoruos
+ID_LIKE=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;0;255;136"
+HOME_URL="https://github.com/yoruos/yoruos"
+DOCUMENTATION_URL="https://wiki.archlinux.org/"
+LOGO=archlinux-logo
